@@ -1,43 +1,41 @@
-# 2026-12-25 离线数仓入门：Hadoop/Hive → ODS → DWD
+# 2026-12-25 离线数仓入门：Hadoop
 
-## 一、Hadoop 和 Hive 的关系
+## 一、Hadoop 
 
-- Hadoop = 分布式底座：HDFS 存数据（切块 + 副本）、YARN 调度资源、MapReduce 管计算
-- Hive = 建在 Hadoop 上的 SQL 层 + 元数据层：Driver 把 SQL 翻译成 MR/Tez/Spark 任务，Metastore 记表结构
-- 一句话记：**Hadoop 是厂房+水电+工人，Hive 是用 SQL 下单的调度台**；管集群本身不归 Hive
-- 核心映射：Hive 表 = Metastore 元数据 + HDFS 目录；分区 = 子目录；数据 = ORC/Parquet 文件
-- 推论：`WHERE dt='2026-12-25'` 只扫一个子目录（分区裁剪）；绕过 Hive 直接 hdfs put 的文件查不到，要 `MSCK REPAIR TABLE`
+- Hadoop = 分布式底座：包含了HDFS,YARN,MapReduce
+       首先HDFS 存数据（切块 + 副本），也就是HDFS 把字节切成块、保存三份，记录元数据（我认为相当于建立一个目录索引，方便后续查询）。切块是为了减少磁盘寻道，块足够大，NameNode 的元数据量才小；而保存三份是为了防止数据能够不丢失，而同时
+  DataNode(也就是存储副本的机器)会每间隔一定时间（假定3秒）向我们的NameNode发送心跳，也就是告诉NameNode我没宕机（没死，还有口气），不然NameNode就认为他宕机了（也就是挂了），要把它保存的那份数据保存到另一台新机器上；     
+      写入时发生什么：客户端先向 NameNode 请求创建文件，NameNode 校验权限并分配块；客户端把数据块写入第一个 DataNode，该节点一边写一边把数据包转发给第二个 DataNode，再转发给第三个 DataNode，形成写入流水线；确认消息沿流水线逐级返回；
+  三份副本都写完后，客户端再通知 NameNode 提交这个文件。​这三个节点不随意选择，而是按机架感知（机架感知是让 NameNode 通过拓扑脚本获知每个 DataNode 所属的逻辑机架。）排列：一份放在本机或本地机架，一份放在不同机架，第三份放在第二份所在的
+  机架但不同节点。网络一断，不同机架的副本仍然可用。
+      读取时发生什么：客户端向 NameNode 询问块的位置；NameNode 返回一份按「同节点 → 同机架 → 跨机架」排好序的 DataNode 列表；客户端直接从距离最近的 DataNode 读取这个块，并校验 checksum。如果校验不通过或读取失败，客户端就换一个副本，
+  同时报告坏块。
+      不适合海量小文件（也就是为什么有hive解决小文件问题）；不适合低延迟随机读写（它的设计目标是高吞吐的批处理，并不追求毫秒级访问；它也不支持随机修改；它采用 一次写入、多次读取（WORM），只允许追加。）；NameNode 是单点，它自身故障不会
+  影响数据，但会影响整个集群能否继续对外提供服务。
+  
+      其次YARN 调度资源，YARN 把集群的 CPU 和内存划成容器、分给作业，同时他将Hadoop变成了一个通用的资源平台（理解成两个角色即可RM和AM）RM只管调度资源，负责「谁申请就分配给谁容器」，它完全不关心容器里跑的是 Map、SQL 还是模型训练；真正
+  的任务级调度由每个作业自己的 AM 负责
+      基本上的形式就是，用户端连接上RM，告诉他我要干这个活了，你赶紧给我资源去弄，然后RM就去找了一个空闲的机器就开始干，同时又派了一个AM在旁边监工，也反馈什么时候再向RM要资源或者反馈出问题了，不然停工了咋搞。活干完了，AM就相当于又被RM给
+  收进储物袋了，有需要的时候再给他放出来，不然AM不就吃白饭了。
+      同时YARN就是分成三种FIFO,fair（公平），Capacity（容量）这三种调度：
+    共同前提：三种调度器都干同一件事：NodeManager 心跳上报资源 → ResourceManager 里的调度器按策略分配 Container（内存 + vcore）→ ApplicationMaster 领取 Container 启动 Task。（也就是同一套工作流程）
+    不同：1.FIFO,是单队列排队（也就是先来后到，毕竟他是单行嘛），适合单用户或纯离线批处理。实现简单但大作业会阻塞小作业
+          2.Capacity，队列保底 + 弹性借用（多行列，层级队列，队列内部还是FIFO）假设A，B两个队列，A队列任务资源不够了，B队列有空闲，A就把B的资源拿过来用了。适合多租户且需要资源下限的场景，也是 Apache 默认。
+          3.fair，按权重公平共享（先保证队列内部的工作都能够进行，再按照不同队列的权重再分配剩余资源）新作业进来后资源向公平份额收敛，小作业响应更快，CDH 默认。
+      
+      最后MapReduce 管计算，MapReduce 把计算过程分成 Map 和 Reduce 两段，中间再做一次数据洗牌
+      Map 任务数由分片决定，Reduce 任务数由参数指定。​ 一个分片默认等于一个 HDFS 块（128MB），所以 300MB 文件产生 3 个 Map 任务；Reduce 数量在 mapreduce.job.reduces 中设置，Hive 会按 hive.exec.reducers.bytes.per.reducer（常见 256MB）
+ 估算，也就是分区数等于 Reduce 数。
+      Combiner 不是默认生效的优化。​ 它本质上是把 Reduce 逻辑提前到 Map 端执行，要求聚合满足结合律和交换律；count/sum/max 能用，avg 不能直接用（avg(avg) 不等于 avg）。Combiner 会执行，但可能执行 0、1 或多次，结果必须不受次数影响。
+      Shuffle 是性能核心。​ 排序、溢写、网络拉取都发生在这里；数据倾斜也发生在这里：如果某个 key 条数特别多，全部数据都会进入同一个 Reduce，其他任务跑完 20 分钟，这个任务还在跑 2 小时。处理办法是两阶段聚合、给热点 key 加盐，或者先过滤异常值
+（例如 user_id = NULL 或 -1 的测试单）。
+      中间结果写入本地磁盘，不写入 HDFS。​ Map 输出先写到运行它的那台机器，Reduce 再通过 HTTP 拉取；只有最终结果写回 HDFS。一个作业跨多个阶段时（例如 Hive 的多表 join），每个阶段之间还会反复读写 HDFS，这是它比 Spark 慢的根本原因：Spark 
+ 用 DAG 把多个算子串成一张图、中间结果尽量留在内存，但底层 Shuffle 换了个名字仍然存在。
+       MapReduce 是 InputSplit 一出来就一个 Map，Map 输出写进内存环形缓冲区，一般情况是再环形缓冲区内写入达到某个设定值，才开始溢写、按分区加 key 排序后溢写到本地磁盘，可选 Combiner 预聚合，Shuffle 按 key 哈希分区，同一个 key 保证进同一
+  个 Reduce，Reduce 聚合约分组后写回 HDFS——Shuffle 和中间结果写入磁盘是它慢的根源，也是数据倾斜发生的地方。
 
-## 二、ODS 贴源层
 
-- 三条铁律：贴源（不改业务含义）、按天分区（`dt=yyyy-MM-dd` 东八区）、可重跑（`INSERT OVERWRITE` 只覆盖单日分区）
-- 命名：`_di` = 按日增量（按 update_time 抽当日变更），`_df` = 按日全量快照
-- 表用 EXTERNAL + ORC + SNAPPY，`external.table.purge=false` 防误删
-- 质量校验：分区非空/行数波动、主键唯一、金额非空非负、与源库对账
-- ODS 不做业务清洗；去重、过滤、字段派生全放 DWD
 
-## 三、DWD 明细层
-
-- 粒度先行：`dwd_order_info_di`（粒度 = 一个订单）与 `dwd_order_detail_di`（粒度 = 一个订单的一个 SKU）分开建
-- 订单级 `pay_amount` 不放明细表，否则明细行做 SUM 会把订单金额重复计算
-- 增量合并全量：昨日 DWD 全量 UNION ALL 当日 ODS 增量 → 按 order_id 用 ROW_NUMBER 取 update_time 最新
-- 先清洗再去重：一条脏更新不能顶掉昨日正确数据
-- tie-breaker：update_time 相同时当日增量优先（来源优先级），保证重跑结果稳定
-- 维度退化：reg_channel、category_id 冗余进事实表；会变的属性（如会员等级）用拉链表 SCD2：`create_time BETWEEN start_date AND end_date`
-- 金额 NULL 不填 0：填 0 会把「缺失」伪装成「免单」，污染 GMV
-
-## 四、今日踩坑与结论
-
-| 问题 | 结论 |
-|---|---|
-| count(1) 和 count(*) 区别？ | 结果完全一样，Hive/Spark 优化器等价改写，没有稳定性能差异；真正不同的是 count(列名)，要读列并跳过 NULL |
-| 金额为什么用 BIGINT 存分？ | DOUBLE 存元有浮点误差，对账会差几分钱 |
-| 时间为什么用 STRING？ | Hive TIMESTAMP 涉及时区转换容易错 8 小时；统一 `yyyy-MM-dd HH:mm:ss` 东八区 |
-| 为什么必须 INSERT OVERWRITE？ | INSERT INTO 重跑会数据翻倍；OVERWRITE 只覆盖单分区，跑 N 次结果一致（幂等） |
-
-## 五、下一步
-
-- [ ] DWS：用户 / 渠道日粒度轻度汇总
-- [ ] ADS：GMV 日报，分清下单、支付、退款三种口径
-- [ ] 调度：dt 按天串行依赖
-- [ ] 调优：数据倾斜、小文件合并
+     HDFS 按 128MB 切块、默认 3 副本按机架分散存放，NameNode 只存文件到块的映射（感觉就是文件在哪），DataNode 每 3 秒心跳汇报，节点宕机自动补副本。YARN 是两级调度：ResourceManager（RM） 只负责把空闲资源打包成 Container 分出去，
+每个作业一个 ApplicationMaster（AM） 管自己的任务拆分、申请和监控，NodeManager 负责本机容器拉起和隔离，所以 MapReduce、Spark、Flink 都能跑在它上面。MapReduce 是 InputSplit 一出来就一个 Map，Map 输出写进内存环形缓冲区、按分区加 key 
+排序后溢写到本地磁盘，可选 Combiner 预聚合，Shuffle 按 key 哈希分区，同一个 key 保证进同一个 Reduce（同一类型的同一处理，熟能生巧），Reduce 聚合约分组后写回 HDFS——Shuffle 和中间结果写入磁盘是它慢的根源，也是数据倾斜发生的地方
