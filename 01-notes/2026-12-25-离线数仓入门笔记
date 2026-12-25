@@ -1,0 +1,43 @@
+# 2026-12-25 离线数仓入门：Hadoop/Hive → ODS → DWD
+
+## 一、Hadoop 和 Hive 的关系
+
+- Hadoop = 分布式底座：HDFS 存数据（切块 + 副本）、YARN 调度资源、MapReduce 管计算
+- Hive = 建在 Hadoop 上的 SQL 层 + 元数据层：Driver 把 SQL 翻译成 MR/Tez/Spark 任务，Metastore 记表结构
+- 一句话记：**Hadoop 是厂房+水电+工人，Hive 是用 SQL 下单的调度台**；管集群本身不归 Hive
+- 核心映射：Hive 表 = Metastore 元数据 + HDFS 目录；分区 = 子目录；数据 = ORC/Parquet 文件
+- 推论：`WHERE dt='2026-12-25'` 只扫一个子目录（分区裁剪）；绕过 Hive 直接 hdfs put 的文件查不到，要 `MSCK REPAIR TABLE`
+
+## 二、ODS 贴源层
+
+- 三条铁律：贴源（不改业务含义）、按天分区（`dt=yyyy-MM-dd` 东八区）、可重跑（`INSERT OVERWRITE` 只覆盖单日分区）
+- 命名：`_di` = 按日增量（按 update_time 抽当日变更），`_df` = 按日全量快照
+- 表用 EXTERNAL + ORC + SNAPPY，`external.table.purge=false` 防误删
+- 质量校验：分区非空/行数波动、主键唯一、金额非空非负、与源库对账
+- ODS 不做业务清洗；去重、过滤、字段派生全放 DWD
+
+## 三、DWD 明细层
+
+- 粒度先行：`dwd_order_info_di`（粒度 = 一个订单）与 `dwd_order_detail_di`（粒度 = 一个订单的一个 SKU）分开建
+- 订单级 `pay_amount` 不放明细表，否则明细行做 SUM 会把订单金额重复计算
+- 增量合并全量：昨日 DWD 全量 UNION ALL 当日 ODS 增量 → 按 order_id 用 ROW_NUMBER 取 update_time 最新
+- 先清洗再去重：一条脏更新不能顶掉昨日正确数据
+- tie-breaker：update_time 相同时当日增量优先（来源优先级），保证重跑结果稳定
+- 维度退化：reg_channel、category_id 冗余进事实表；会变的属性（如会员等级）用拉链表 SCD2：`create_time BETWEEN start_date AND end_date`
+- 金额 NULL 不填 0：填 0 会把「缺失」伪装成「免单」，污染 GMV
+
+## 四、今日踩坑与结论
+
+| 问题 | 结论 |
+|---|---|
+| count(1) 和 count(*) 区别？ | 结果完全一样，Hive/Spark 优化器等价改写，没有稳定性能差异；真正不同的是 count(列名)，要读列并跳过 NULL |
+| 金额为什么用 BIGINT 存分？ | DOUBLE 存元有浮点误差，对账会差几分钱 |
+| 时间为什么用 STRING？ | Hive TIMESTAMP 涉及时区转换容易错 8 小时；统一 `yyyy-MM-dd HH:mm:ss` 东八区 |
+| 为什么必须 INSERT OVERWRITE？ | INSERT INTO 重跑会数据翻倍；OVERWRITE 只覆盖单分区，跑 N 次结果一致（幂等） |
+
+## 五、下一步
+
+- [ ] DWS：用户 / 渠道日粒度轻度汇总
+- [ ] ADS：GMV 日报，分清下单、支付、退款三种口径
+- [ ] 调度：dt 按天串行依赖
+- [ ] 调优：数据倾斜、小文件合并
